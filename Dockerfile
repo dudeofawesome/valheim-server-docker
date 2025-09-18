@@ -58,11 +58,12 @@ COPY valheim-backup /usr/local/bin/
 COPY valheim-updater /usr/local/bin/
 COPY valheim-plus-updater /usr/local/bin/
 COPY bepinex-updater /usr/local/bin/
+COPY gale-profile-sync /usr/local/bin/
 COPY valheim-server /usr/local/bin/
 COPY defaults /usr/local/etc/valheim/
 COPY common /usr/local/etc/valheim/
 COPY contrib/* /usr/local/share/valheim/contrib/
-RUN chmod 755 /usr/local/sbin/bootstrap /usr/local/bin/valheim-*
+RUN chmod 755 /usr/local/sbin/bootstrap /usr/local/bin/valheim-* /usr/local/bin/gale-profile-sync /usr/local/bin/bepinex-updater
 RUN if [ "${TESTS:-true}" = true ]; then \
     shellcheck -a -x -s bash -e SC2034 \
     /usr/local/sbin/bootstrap \
@@ -74,6 +75,7 @@ RUN if [ "${TESTS:-true}" = true ]; then \
     /usr/local/bin/valheim-updater \
     /usr/local/bin/valheim-plus-updater \
     /usr/local/bin/bepinex-updater \
+    /usr/local/bin/gale-profile-sync \
     /usr/local/share/valheim/contrib/*.sh \
     ; \
     fi
@@ -108,7 +110,6 @@ RUN sed -i -E 's/(deb|security).debian.org/archive.debian.org/g' /etc/apt/source
 
 FROM debian:trixie-slim
 ENV DEBIAN_FRONTEND=noninteractive
-COPY --from=build-env /usr/local/ /usr/local/
 COPY --from=i386-libs /lib/ld-linux.so.2 /lib/ld-linux.so.2
 COPY --from=i386-libs /lib/i386-linux-gnu /lib/i386-linux-gnu
 COPY --from=i386-libs /usr/lib/i386-linux-gnu /usr/lib/i386-linux-gnu
@@ -140,16 +141,18 @@ RUN groupadd -g "${PGID:-0}" -o valheim \
     libpulse-dev \
     libatomic1 \
     libc6 \
-    tini \
-    && echo 'LANG="en_US.UTF-8"' > /etc/default/locale \
+    tini
+
+RUN echo 'LANG="en_US.UTF-8"' > /etc/default/locale \
     && echo "en_US.UTF-8 UTF-8" >> /etc/locale.gen \
     && rm -f /bin/sh \
     && ln -s /bin/bash /bin/sh \
     && locale-gen \
     && update-alternatives --install /usr/bin/python python /usr/bin/python3 1 \
     && usermod -a -G crontab valheim \
-    && apt-get clean \
-    && mkdir -p /var/spool/cron/crontabs /var/log/supervisor /opt/valheim /opt/steamcmd /home/valheim/.config/unity3d/IronGate /config /var/run/valheim \
+    && apt-get clean
+
+RUN mkdir -p /var/spool/cron/crontabs /var/log/supervisor /opt/valheim /opt/steamcmd /home/valheim/.config/unity3d/IronGate /config /var/run/valheim \
     && ln -s /config /home/valheim/.config/unity3d/IronGate/Valheim \
     && ln -s /usr/local/bin/busybox /usr/local/sbin/syslogd \
     && ln -s /usr/local/bin/busybox /usr/local/sbin/mkpasswd \
@@ -176,8 +179,9 @@ RUN groupadd -g "${PGID:-0}" -o valheim \
     && ln -s /usr/local/bin/busybox /usr/local/bin/xz \
     && ln -s /usr/local/bin/busybox /usr/local/bin/pstree \
     && ln -s /usr/local/bin/busybox /usr/local/bin/killall \
-    && ln -s /usr/local/bin/busybox /usr/local/bin/bc \
-    && curl -L -o /tmp/steamcmd_linux.tar.gz https://steamcdn-a.akamaihd.net/client/installer/steamcmd_linux.tar.gz \
+    && ln -s /usr/local/bin/busybox /usr/local/bin/bc
+
+RUN curl -L -o /tmp/steamcmd_linux.tar.gz https://steamcdn-a.akamaihd.net/client/installer/steamcmd_linux.tar.gz \
     && tar xzvf /tmp/steamcmd_linux.tar.gz -C /opt/steamcmd/ \
     && chown valheim:valheim /var/run/valheim \
     && chown -R root:root /opt/steamcmd \
@@ -185,10 +189,14 @@ RUN groupadd -g "${PGID:-0}" -o valheim \
     /opt/steamcmd/linux32/steamcmd \
     /opt/steamcmd/linux32/steamerrorreporter \
     /usr/bin/supervisord \
-    && cd "/opt/steamcmd" \
+    && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
+
+RUN cd "/opt/steamcmd" \
     && su - valheim -c "/opt/steamcmd/steamcmd.sh +login anonymous +quit" \
-    && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* \
+    && rm -rf /tmp/* /var/tmp/* \
     && date --utc --iso-8601=seconds > /usr/local/etc/build.date
+
+COPY --from=build-env /usr/local/ /usr/local/
 
 EXPOSE 2456-2458/udp
 EXPOSE 9001/tcp
