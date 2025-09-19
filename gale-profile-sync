@@ -1,0 +1,340 @@
+#!/bin/bash
+# gale-profile-sync is being called by
+# valheim-updater when $GALE_PROFILE_ID is set
+# It fetches a Gale profile metadata, extracts the mod list,
+# downloads mods from Thunderstore, and installs them
+# to the BepInEx structure
+
+# Include defaults and common functions
+. /usr/local/etc/valheim/defaults
+. /usr/local/etc/valheim/common
+
+
+main() {
+    local profile_response
+    local profile_updated_at
+
+    # Skip if no profile ID is configured
+    if [ -z "$GALE_PROFILE_ID" ]; then
+        debug "No Gale profile ID configured - skipping Gale sync"
+        return 0
+    fi
+
+    # Only run if BepInEx is enabled
+    if [ "$BEPINEX" != true ]; then
+        warn "Gale profile sync requires BepInEx to be enabled - skipping"
+        return 0
+    fi
+
+    info "Starting Gale profile sync for profile ID: $GALE_PROFILE_ID"
+
+    # Fetch profile metadata from Gale API
+    if ! profile_response=$(curl -sfSL -H "accept: application/json" "$GALE_API_BASE_URL/profile/$GALE_PROFILE_ID/meta"); then
+        error "Failed to retrieve Gale profile metadata from API: $GALE_API_BASE_URL/profile/$GALE_PROFILE_ID/meta"
+        return 1
+    fi
+
+    # Extract profile metadata
+    profile_updated_at=$(jq -r '.updatedAt // empty' <<< "$profile_response")
+
+    if [ -z "$profile_updated_at" ] || [ "$profile_updated_at" = "null" ]; then
+        warn "No updatedAt timestamp found in profile metadata - proceeding anyway"
+        profile_updated_at=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+    fi
+
+    # Check if we need to update the profile
+    check_for_profile_update \
+        "$profile_response" \
+        "$profile_updated_at" \
+        "$gale_mergefile" \
+        "$gale_download_path"
+}
+
+
+check_for_profile_update() {
+    local profile_data="$1"
+    local remote_updated_at="$2"
+    local mergefile="$3"
+    local download_path="$4"
+    local metadata_file="$download_path/profile_metadata.json"
+    local local_updated_at
+    local local_installed_at
+
+    mkdir -p "$download_path"
+    cd "$download_path" || fatal "Could not cd $download_path"
+
+    if [ -f "$metadata_file" ] && [ -f "$metadata_file.updated_at" ] && [ -f "$metadata_file.installed_at" ]; then
+        local_updated_at=$(< "$metadata_file.updated_at")
+        local_installed_at=$(< "$metadata_file.installed_at")
+        if [ "$local_updated_at" = "$remote_updated_at" ] && [ "$local_updated_at" = "$local_installed_at" ]; then
+            debug "Local Gale profile is identical to remote profile and was successfully installed - no update required"
+        else
+            info "Local Gale profile with update date $local_updated_at differs from remote date $remote_updated_at or failed to successfully install - updating"
+            prepare_profile_update "$profile_data" "$remote_updated_at" "$mergefile" "$metadata_file"
+        fi
+    else
+        info "Fresh Gale profile install"
+        prepare_profile_update "$profile_data" "$remote_updated_at" "$mergefile" "$metadata_file"
+    fi
+
+    # Check if we need to process the profile
+    check_profile_merge "$mergefile" "$download_path" "$metadata_file"
+}
+
+
+prepare_profile_update() {
+    local profile_data="$1"
+    local updated_at="$2"
+    local mergefile="$3"
+    local metadata_file="$4"
+
+    debug "Saving Gale profile metadata to $metadata_file"
+    echo "$profile_data" > "$metadata_file"
+    echo "$updated_at" > "$metadata_file.updated_at"
+    touch "$mergefile"
+    info "Successfully saved Gale profile metadata"
+}
+
+
+check_profile_merge() {
+    local mergefile="$1"
+    local download_path="$2"
+    local metadata_file="$3"
+
+    # The control file $mergefile is either created
+    # in prepare_profile_update() if the profile is being installed for
+    # the first time or an update is available, or
+    # it is created by valheim-updater if a Valheim server update
+    # was downloaded and the profile needs to be reapplied.
+    if [ -f "$mergefile" ]; then
+        info "Gale profile needs to be processed - installing mods from manifest"
+        if process_gale_profile "$metadata_file"; then
+            debug "Successfully processed Gale profile"
+            cp -f "$metadata_file.updated_at" "$metadata_file.installed_at"
+            rm -f "$mergefile"
+            # Signal that we've made changes and server should restart
+            write_restart_file updated
+        else
+            error "Failed to process Gale profile - retrying later"
+            return 1
+        fi
+    fi
+}
+
+
+process_gale_profile() {
+    local metadata_file="$1"
+    local mod_count
+
+    if [ ! -f "$metadata_file" ]; then
+        error "Profile metadata file not found: $metadata_file"
+        return 1
+    fi
+
+    # Check if mods exist in the manifest
+    mod_count=$(jq -r '.manifest.mods | length' "$metadata_file" 2>/dev/null)
+    if [ -z "$mod_count" ] || [ "$mod_count" = "null" ] || [ "$mod_count" = "0" ]; then
+        warn "No mods found in Gale profile manifest"
+        return 0
+    fi
+
+    info "Processing $mod_count mods from Gale profile manifest"
+
+    # Process mods from the manifest
+    if ! process_mod_manifest "$metadata_file"; then
+        error "Failed to process mod manifest"
+        return 1
+    fi
+
+    # Download and install profile config if available
+    download_profile_configs
+
+    return 0
+}
+
+
+process_mod_manifest() {
+    local metadata_file="$1"
+    local mod_name
+    local mod_namespace
+    local mod_author
+    local mod_version
+    local blacklisted_mods
+    local is_blacklisted
+
+    # Convert blacklist to array for easier checking
+    read -ra blacklisted_mods <<< "$GALE_MOD_BLACKLIST"
+
+    # Process each mod in the manifest
+    jq -r '.manifest.mods[] | select(.enabled == true) | "\(.name)|\(.version.major).\(.version.minor).\(.version.patch)"' "$metadata_file" 2>/dev/null | while IFS='|' read -r mod_full_name mod_version; do
+        # Skip empty entries
+        if [ -z "$mod_full_name" ]; then
+            continue
+        fi
+
+        # Parse mod name format: "Author-ModName"
+        if [[ "$mod_full_name" =~ ^([^-]+)-(.+)$ ]]; then
+            mod_author="${BASH_REMATCH[1]}"
+            mod_name="${BASH_REMATCH[2]}"
+        else
+            warn "Could not parse mod name format: $mod_full_name - skipping"
+            continue
+        fi
+
+        # Check if mod is blacklisted
+        is_blacklisted=false
+        for blacklisted_mod in "${blacklisted_mods[@]}"; do
+            if [[ "$mod_name" == *"$blacklisted_mod"* ]] || [[ "$blacklisted_mod" == *"$mod_name"* ]] || [[ "$mod_full_name" == *"$blacklisted_mod"* ]]; then
+                info "Skipping blacklisted mod: $mod_full_name"
+                is_blacklisted=true
+                break
+            fi
+        done
+
+        if [ "$is_blacklisted" = false ]; then
+            info "Processing mod: $mod_full_name (version: $mod_version)"
+            download_and_install_mod "$mod_author" "$mod_name" "$mod_version"
+        fi
+    done
+
+    echo "DONE PROCESSING MODS. SLEEPING FOR DEBUGGING"
+    sleep 3600
+
+    return 0
+}
+
+
+download_and_install_mod() {
+    local mod_namespace="$1"
+    local mod_name="$2"
+    local mod_version="$3"
+    local api_response
+    local download_url
+    local mod_zipfile
+    local mod_download_path="$gale_download_path/mods"
+
+    echo "Downloading mod:"
+    echo mod_namespace="$mod_namespace"
+    echo mod_name="$mod_name"
+    echo mod_version="$mod_version"
+
+    mkdir -p "$mod_download_path"
+
+    # Get mod info from Thunderstore API
+    if ! api_response=$(curl -sfSL -H "accept: application/json" "https://thunderstore.io/api/experimental/package/$mod_namespace/$mod_name/"); then
+        warn "Failed to retrieve mod info from Thunderstore for $mod_namespace/$mod_name - skipping"
+        return 0
+    fi
+
+    # Extract download URL from the appropriate version or latest
+    if [ -n "$mod_version" ] && [ "$mod_version" != "null" ]; then
+        download_url=$(jq -r ".versions[] | select(.version_number == \"$mod_version\") | .download_url" <<< "$api_response" | head -n 1)
+    fi
+
+    # Fall back to latest version if specific version not found
+    if [ -z "$download_url" ] || [ "$download_url" = "null" ]; then
+        download_url=$(jq -r ".latest.download_url" <<< "$api_response")
+    fi
+
+    if [ -z "$download_url" ] || [ "$download_url" = "null" ]; then
+        warn "Could not find download URL for mod $mod_namespace/$mod_name - skipping"
+        return 0
+    fi
+
+    mod_zipfile="$mod_download_path/${mod_namespace}-${mod_name}.zip"
+
+    # Download the mod
+    debug "Downloading mod $mod_namespace/$mod_name from $download_url"
+    if ! curl -sfSL -o "$mod_zipfile" "$download_url"; then
+        warn "Failed to download mod $mod_namespace/$mod_name - skipping"
+        return 0
+    fi
+
+    # Install the mod to BepInEx plugins directory
+    install_mod_to_bepinex "$mod_zipfile" "$mod_namespace" "$mod_name"
+}
+
+
+install_mod_to_bepinex() {
+    local mod_zipfile="$1"
+    local mod_namespace="$2"
+    local mod_name="$3"
+    local plugins_dir="$bepinex_install_path/BepInEx/plugins"
+    local temp_extract_dir
+    local dll_files
+
+    echo "Installing mod:"
+    echo mod_zipfile="$mod_zipfile"
+    echo mod_namespace="$mod_namespace"
+    echo mod_name="$mod_name"
+
+    # Ensure plugins directory exists
+    mkdir -p "$plugins_dir"
+
+    # Create temporary extraction directory
+    temp_extract_dir=$(mktemp -d)
+
+    # Extract mod archive
+    if ! unzip -q -d "$temp_extract_dir" "$mod_zipfile"; then
+        warn "Failed to extract mod archive for $mod_namespace/$mod_name - skipping"
+        rm -rf "$temp_extract_dir"
+        return 0
+    fi
+
+    # Find and install .dll files
+    dll_files=$(find "$temp_extract_dir" -name "*.dll" -type f)
+    if [ -n "$dll_files" ]; then
+        debug "Installing DLL files for mod $mod_namespace/$mod_name"
+        echo "$dll_files" | while read -r dll_file; do
+            cp "$dll_file" "$plugins_dir/"
+        done
+    fi
+
+    # Install any config files to the config directory
+    find "$temp_extract_dir" -name "*.cfg" -type f | while read -r cfg_file; do
+        debug "Installing config file: $(basename "$cfg_file")"
+        cp "$cfg_file" "$bepinex_config_path/"
+    done
+
+    # Clean up
+    rm -rf "$temp_extract_dir"
+
+    info "Successfully installed mod: $mod_namespace/$mod_name"
+}
+
+
+download_profile_configs() {
+    local config_download_url="$GALE_API_BASE_URL/profile/$GALE_PROFILE_ID"
+    local config_zipfile="$gale_download_path/profile_configs.zip"
+    local temp_extract_dir
+
+    # Download the full profile (which includes configs) only if we need configs
+    debug "Downloading Gale profile configs"
+    if ! curl -sfSL -o "$config_zipfile" "$config_download_url"; then
+        debug "Failed to download profile configs - continuing without them"
+        return 0
+    fi
+
+    # Extract and install config files
+    temp_extract_dir=$(mktemp -d)
+    if unzip -q -d "$temp_extract_dir" "$config_zipfile"; then
+        local config_dir
+        config_dir=$(find "$temp_extract_dir" -name "config" -type d | head -n 1)
+        if [ -n "$config_dir" ] && [ -d "$config_dir" ]; then
+            info "Installing Gale profile configurations"
+            mkdir -p "$bepinex_config_path"
+            rsync -a --itemize-changes "$config_dir/" "$bepinex_config_path/"
+        else
+            debug "No config directory found in Gale profile"
+        fi
+    else
+        debug "Failed to extract profile configs"
+    fi
+
+    # Clean up
+    rm -rf "$temp_extract_dir"
+    rm -f "$config_zipfile"
+}
+
+
+main

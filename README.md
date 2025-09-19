@@ -48,6 +48,8 @@ This project is hosted at [https://github.com/lloesche/valheim-server-docker](ht
 - [Modding](#modding)
   - [BepInExPack Valheim](#bepinexpack-valheim)
     - [Configuration](#configuration)
+  - [Gale Profile Sync](#gale-profile-sync)
+    - [Configuration {#gale-configuration}](#configuration-gale-configuration)
   - [ValheimPlus](#valheimplus)
     - [Updates](#updates-1)
     - [Configuration](#configuration-1)
@@ -740,6 +742,53 @@ BepInEx plugins must be copied into the `/config/bepinex/plugins/` directory. Fr
 ### Configuration
 
 See [Mod config from Environment Variables](#mod-config-from-environment-variables)
+
+## Gale Profile Sync
+
+**Enable with**
+| Variable | Value |
+|----------|-------|
+| `BEPINEX` | `true` |
+| `GALE_PROFILE_ID` | `<profile_id>` |
+
+[Gale](https://github.com/Kesomannen/gale) is a mod manager for Unity games including Valheim. This container supports Gale's profile sync feature, which allows you to automatically download and install mods from a Gale profile to your Valheim server.
+
+**Requirements:**
+
+- BepInEx must be enabled (`BEPINEX=true`)
+- A valid Gale profile ID must be provided
+
+The Gale profile sync will:
+
+1. Fetch the profile metadata from the Gale sync service
+2. Download all enabled mods from Thunderstore
+3. Install the mods to the BepInEx plugins directory
+4. Apply any configuration files from the profile
+5. Respect the mod blacklist to skip unwanted mods
+
+### Configuration {#gale-configuration}
+
+| Variable             | Description                               | Default                                |
+| -------------------- | ----------------------------------------- | -------------------------------------- |
+| `GALE_PROFILE_ID`    | The Gale profile ID to sync from          | (empty)                                |
+| `GALE_MOD_BLACKLIST` | Space-separated list of mod names to skip | (empty)                                |
+| `GALE_API_BASE_URL`  | Base URL for the Gale sync API            | `https://gale-sync.kesomannen.dev/api` |
+
+**Example:**
+
+```bash
+BEPINEX=true
+GALE_PROFILE_ID=0K0IMB
+GALE_MOD_BLACKLIST="Shortcuts DodgeShortcut"
+```
+
+The blacklist is useful for filtering out client-side mods that don't make sense on a server, such as:
+
+- UI enhancement mods
+- Client-side shortcuts
+- Visual-only modifications
+
+Gale profile sync runs automatically using the same `UPDATE_CRON` schedule as other mod updates.
 
 ## ValheimPlus
 

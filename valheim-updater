@@ -86,7 +86,15 @@ check_mods() {
     check_mod "$valheim_server_update_status" "BepInEx" "$BEPINEX" "$bepinex_mergefile" "$bepinex_install_path" "$bepinex_updater"
     local mod_bepinex_status=$?
 
-    if [ $mod_vp_status -ne 0 ] || [ $mod_bepinex_status -ne 0 ]; then
+    # Check Gale profile sync (depends on BepInEx being enabled)
+    local gale_enabled=false
+    if [ -n "$GALE_PROFILE_ID" ]; then
+        gale_enabled=true
+    fi
+    check_mod "$valheim_server_update_status" "Gale" "$gale_enabled" "$gale_mergefile" "" "$gale_updater"
+    local mod_gale_status=$?
+
+    if [ $mod_vp_status -ne 0 ] || [ $mod_bepinex_status -ne 0 ] || [ $mod_gale_status -ne 0 ]; then
         ret=1
     fi
     return $ret

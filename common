@@ -41,6 +41,14 @@ bepinex_mergefile="$bepinex_download_path/merge" # Signaling file created by val
                                                  # with BepInEx
 bepinex_zipfile=BepInEx.zip                      # Name of the BepInEx archive
 
+# Gale Profile Sync
+gale_updater=/usr/local/bin/gale-profile-sync
+gale_download_path=/opt/valheim/dl/gale          # Gale profile and mods download directory
+gale_mergefile="$gale_download_path/merge"       # Signaling file created by valheim-updater
+                                                 # that tells gale-profile-sync that Valheim
+                                                 # server was updated and mods need to be reapplied
+gale_profile_zipfile=profile.zip                 # Name of the Gale profile archive
+
 # Collection of PID files
 valheim_server_pidfile=/var/run/valheim/valheim-server.pid
 valheim_updater_pidfile=/var/run/valheim/valheim-updater.pid
@@ -184,7 +192,7 @@ server_is_running() {
 server_is_listening() {
     # Check if server is listening on either server or query port
     # since crossplay-enabled servers don't listen on $SERVER_PORT
-    
+
     awk -v server_port="$SERVER_PORT" -v server_query_port="$SERVER_QUERY_PORT" -Wposix '
         BEGIN {
             exit_code = 1
